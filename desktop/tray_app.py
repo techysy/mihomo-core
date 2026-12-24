@@ -4,8 +4,10 @@
 
 架构：
   - 单进程承载托盘（pystray）+ Web 状态页/MetaCubeXD 反代（status_server.py）
+  - Windows 优先使用 pywebview + 系统 Edge WebView2 独立桌面壳（无地址栏、自有图标、
+    关窗收托盘、缓存持久化秒开）；缺运行时或非 Windows 自动回退 Edge/Chrome --app= 或浏览器
   - 通过 CoreManager 托管 mihomo 内核子进程（默认绑定 127.0.0.1，防防火墙弹窗与局域网暴露）
-  - 托盘提供：打开 MetaCubeXD / 状态页、一键系统代理开关、允许局域网切换、
+  - 托盘提供：打开主窗口 / MetaCubeXD / 状态页、一键系统代理开关、允许局域网切换、
     代理模式切换（Rule/Global/Direct）、内核启停/重启、开机自启、检查桌面端更新
 """
 import argparse
@@ -52,7 +54,7 @@ def _load_tray_image(running):
 
 
 class DesktopTrayApp(object):
-    def __init__(self):
+    def __init__(self, force_no_shell=False):
         self.loc = tray_core.detect_locale()
         self.data_dir = core_manager.resolve_data_dir(
             os.path.join(ROOT_DIR, "app", "status_server.py")
@@ -65,6 +67,10 @@ class DesktopTrayApp(object):
         self.httpd = None
         self.server_thread = None
         self.icon = None
+        self.shell = None
+        self.shell_mode = tray_core.choose_desktop_window_mode(
+            prefer_shell=(not force_no_shell and bool(self.cfg.get("window_shell", True)))
+        )
         self._quitting = False
         self._sys_proxy_enabled_by_us = False
         self._last_running = False
@@ -86,9 +92,32 @@ class DesktopTrayApp(object):
     def panel_url(self):
         return "http://127.0.0.1:%s/ui/" % self.S.PORT
 
+    @property
+    def setup_url(self):
+        return self.status_url.rstrip("/") + "/setup"
+
+    @property
+    def initial_url(self):
+        if os.path.isfile(self.S.SUBSCRIPTION_PATH):
+            return self.panel_url
+        return self.setup_url
+
+    def _open_ui(self, url=None):
+        """打开界面：WebView2 壳在线时直接秒开/前置，否则用 --app= 或浏览器打开。"""
+        if self.shell is not None and self.shell.is_ready():
+            if self.shell.show(url=url):
+                return True
+        target = url or self.initial_url
+        return tray_core.open_url(target, prefer_app_window=(self.shell_mode == "app_window"))
+
+    def _handle_remote_show(self, target_url=""):
+        url = target_url if (target_url and target_url.startswith("http://127.0.0.1:")) else None
+        return self._open_ui(url)
+
     def start_backend(self):
         S = self.S
         os.makedirs(S.DATA_DIR, exist_ok=True)
+        S.DESKTOP_SHOW_HANDLER = self._handle_remote_show
         S.bootstrap_managed_core()
         note = S.bootstrap_panel()
         if note:
@@ -103,6 +132,7 @@ class DesktopTrayApp(object):
                 self._sys_proxy_enabled_by_us = True
 
     def stop_backend(self):
+        self.S.DESKTOP_SHOW_HANDLER = None
         sp = self._sys_proxy_status()
         if self._sys_proxy_enabled_by_us or sp.get("is_ours"):
             try:
@@ -141,11 +171,14 @@ class DesktopTrayApp(object):
         cfg = self.S.clash_api("/configs", timeout=1.5) or {}
         return str(cfg.get("mode") or "").lower()
 
+    def _on_show_window(self, _icon=None, _item=None):
+        self._open_ui(None)
+
     def _on_open_panel(self, _icon=None, _item=None):
-        tray_core.open_url(self.panel_url)
+        self._open_ui(self.panel_url)
 
     def _on_open_status(self, _icon=None, _item=None):
-        tray_core.open_url(self.status_url)
+        self._open_ui(self.status_url)
 
     def _on_toggle_sys_proxy(self, icon, _item):
         cur_ours = self._sys_proxy_on()
@@ -253,8 +286,13 @@ class DesktopTrayApp(object):
 
     def _on_quit(self, icon, _item):
         self._quitting = True
+        if self.shell is not None:
+            self.shell.destroy()
         self.stop_backend()
-        icon.stop()
+        try:
+            icon.stop()
+        except Exception:
+            pass
 
     def _build_menu(self):
         import pystray
@@ -278,9 +316,13 @@ class DesktopTrayApp(object):
         else:
             sys_proxy_label = self._t("menu.sysProxy", port=self.S.PROXY_PORT)
 
-        return Menu(
-            Item(status_text, None, enabled=False),
-            Item(self._t("menu.openPanel"), self._on_open_panel, default=True),
+        items = [Item(status_text, None, enabled=False)]
+        if self.shell_mode == "webview":
+            items.append(Item(self._t("menu.showWindow"), self._on_show_window, default=True))
+            items.append(Item(self._t("menu.openPanel"), self._on_open_panel))
+        else:
+            items.append(Item(self._t("menu.openPanel"), self._on_open_panel, default=True))
+        items.extend([
             Item(self._t("menu.openStatus"), self._on_open_status),
             Menu.SEPARATOR,
             Item(
@@ -319,7 +361,8 @@ class DesktopTrayApp(object):
             Item(self._t("menu.checkUpdate"), self._on_check_update),
             Menu.SEPARATOR,
             Item(self._t("menu.quit"), self._on_quit),
-        )
+        ])
+        return Menu(*items)
 
     def _refresh_menu(self, icon):
         if not icon or self._quitting:
@@ -349,13 +392,9 @@ class DesktopTrayApp(object):
                 self._last_sp = sp_key
                 self._refresh_menu(icon)
 
-    def run(self, auto_open_setup=True):
+    def run(self, auto_open_setup=True, start_minimized=False):
         import pystray
         self.start_backend()
-        if auto_open_setup and not os.path.isfile(self.S.SUBSCRIPTION_PATH):
-            threading.Timer(
-                0.8, lambda: tray_core.open_url(self.status_url.rstrip("/") + "/setup")
-            ).start()
         running = self._core_running()
         self._last_running = running
         self._last_ver = self._core_ver() if running else ""
@@ -367,6 +406,50 @@ class DesktopTrayApp(object):
         )
         self.icon = icon
         threading.Thread(target=self._poll_loop, args=(icon,), daemon=True).start()
+
+        if self.shell_mode == "webview":
+            try:
+                import shell_window
+                icon_file = _asset_path("icon.ico") or _asset_path("icon.png")
+                minimized = bool(start_minimized or self.cfg.get("start_minimized"))
+                if not auto_open_setup and not os.path.isfile(self.S.SUBSCRIPTION_PATH):
+                    minimized = True
+                self.shell = shell_window.DesktopShell(
+                    initial_url=self.initial_url,
+                    title="Mihomo Core",
+                    width=int(self.cfg.get("window_width") or 1160),
+                    height=int(self.cfg.get("window_height") or 760),
+                    data_dir=self.data_dir,
+                    icon_path=icon_file,
+                    start_minimized=minimized,
+                    dark=tray_core.detect_windows_dark_theme(),
+                    on_log=self.S._log,
+                )
+                tray_thread = threading.Thread(target=icon.run, daemon=True)
+                tray_thread.start()
+                self.shell.start()
+                if not self._quitting:
+                    self._quitting = True
+                    try:
+                        icon.stop()
+                    except Exception:
+                        pass
+                return
+            except Exception as e:
+                self.S._log("webview shell failed, falling back to browser mode: %r" % (e,))
+                self.shell = None
+                self.shell_mode = tray_core.choose_desktop_window_mode(
+                    prefer_shell=True, has_pywebview=False, has_webview2=False
+                )
+                self._refresh_menu(icon)
+            finally:
+                if self._quitting:
+                    self.stop_backend()
+
+        if auto_open_setup and not os.path.isfile(self.S.SUBSCRIPTION_PATH):
+            threading.Timer(
+                0.8, lambda: self._open_ui(self.setup_url)
+            ).start()
         try:
             icon.run()
         finally:
@@ -395,7 +478,11 @@ def main(argv=None):
     ap.add_argument("--headless-check", action="store_true",
                     help="验证模块与资产加载后退出（CI 冒烟用）")
     ap.add_argument("--no-browser", action="store_true",
-                    help="单实例探测命中或首次无订阅时不自动弹浏览器")
+                    help="单实例探测命中或首次无订阅时不自动弹浏览器/窗口")
+    ap.add_argument("--no-shell", action="store_true",
+                    help="禁用 WebView2 桌面壳，回退到独立浏览器窗口模式")
+    ap.add_argument("--minimized", action="store_true",
+                    help="启动后最小化到系统托盘（适合开机自启）")
     args = ap.parse_args(raw_argv)
 
     if args.headless_check:
@@ -406,7 +493,10 @@ def main(argv=None):
         for k, v in tray_core.desktop_env_from_config(cfg, data_dir).items():
             os.environ[k] = v
         import status_server as S  # noqa: E402
-        print("OK", "version=" + S.APP_VERSION, "core_bin=" + str(S.CORE_BIN or ""))
+        mode = tray_core.choose_desktop_window_mode(
+            prefer_shell=(not args.no_shell and bool(cfg.get("window_shell", True)))
+        )
+        print("OK", "version=" + S.APP_VERSION, "core_bin=" + str(S.CORE_BIN or ""), "shell_mode=" + mode)
         return 0
 
     data_dir = core_manager.resolve_data_dir(
@@ -418,10 +508,17 @@ def main(argv=None):
         if not args.no_browser:
             sub_file = os.path.join(data_dir, "subscription_url")
             target = ("http://127.0.0.1:%d/ui/" % port) if os.path.isfile(sub_file) else ("http://127.0.0.1:%d/setup" % port)
-            tray_core.open_url(target)
+            if not tray_core.notify_existing_instance(port, target_url=target):
+                tray_core.open_url(
+                    target,
+                    prefer_app_window=(not args.no_shell and bool(cfg.get("window_shell", True))),
+                )
         return 0
 
-    DesktopTrayApp().run(auto_open_setup=not args.no_browser)
+    DesktopTrayApp(force_no_shell=args.no_shell).run(
+        auto_open_setup=not args.no_browser,
+        start_minimized=args.minimized,
+    )
     return 0
 
 

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" role="img" aria-label="Mihomo Core">
+  <defs>
+    <linearGradient id="mcMinBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8C33"/>
+      <stop offset="100%" stop-color="#F24E00"/>
+    </linearGradient>
+    <linearGradient id="mcMinRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#mcMinBg)"/>
+  <rect x="4.5" y="4.5" width="55" height="55" rx="13.5" fill="none" stroke="url(#mcMinRim)" stroke-width="1"/>
+  <rect x="15" y="19" width="7.2" height="26" rx="3.6" fill="#FFFFFF" fill-opacity="0.68"/>
+  <rect x="41.8" y="19" width="7.2" height="26" rx="3.6" fill="#FFFFFF" fill-opacity="0.68"/>
+  <path d="M18.6 22.6L32 36L45.4 22.6" fill="none" stroke="#FFFFFF" stroke-width="7.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -21,6 +21,10 @@ DEFAULT_DESKTOP_CONFIG = {
     "proxy_port": 7890,
     "api_port": 9090,
     "status_port": 9092,
+    "window_shell": True,
+    "start_minimized": False,
+    "window_width": 1160,
+    "window_height": 760,
 }
 
 STRINGS = {
@@ -29,6 +33,7 @@ STRINGS = {
         "status.runningNoVer": "运行中",
         "status.starting": "正在启动…",
         "status.stopped": "已停止",
+        "menu.showWindow": "打开主窗口",
         "menu.openPanel": "打开 MetaCubeXD 面板",
         "menu.openStatus": "打开状态页（订阅 / 规则 / 更新）",
         "menu.sysProxy": "系统代理（127.0.0.1:{port}）",
@@ -55,6 +60,7 @@ STRINGS = {
         "status.runningNoVer": "Running",
         "status.starting": "Starting…",
         "status.stopped": "Stopped",
+        "menu.showWindow": "Open Window",
         "menu.openPanel": "Open MetaCubeXD Panel",
         "menu.openStatus": "Open Status Page (Sub / Rules / Update)",
         "menu.sysProxy": "System Proxy (127.0.0.1:{port})",
@@ -125,12 +131,16 @@ def load_desktop_config(data_dir):
             with open(path, encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
-                for k in ("allow_lan", "auto_sys_proxy"):
+                for k in ("allow_lan", "auto_sys_proxy", "window_shell", "start_minimized"):
                     if k in raw:
                         cfg[k] = bool(raw[k])
                 for k in ("proxy_port", "api_port", "status_port"):
                     if k in raw and isinstance(raw[k], int) and 1 <= raw[k] <= 65535:
                         cfg[k] = raw[k]
+                if "window_width" in raw and isinstance(raw["window_width"], int) and 480 <= raw["window_width"] <= 3840:
+                    cfg["window_width"] = raw["window_width"]
+                if "window_height" in raw and isinstance(raw["window_height"], int) and 360 <= raw["window_height"] <= 2160:
+                    cfg["window_height"] = raw["window_height"]
         except Exception:
             pass
     return cfg
@@ -178,6 +188,125 @@ def probe_existing_instance(status_port=9092, timeout=1.2):
     except Exception:
         pass
     return False
+
+
+def notify_existing_instance(status_port=9092, target_url="", timeout=1.5):
+    """通知已运行的桌面壳实例前置显示窗口（仅本机回环）。返回 True 表示壳已接管。"""
+    url = "http://127.0.0.1:%d/api/desktop/show" % int(status_port)
+    payload = json.dumps({"url": str(target_url or "")}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status == 200:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+                return bool(data.get("ok"))
+    except Exception:
+        pass
+    return False
+
+
+def detect_webview2_runtime():
+    """在 Windows 上检测系统 Edge WebView2 Runtime 版本（无则返回空串）。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+        guids = (
+            "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",  # Evergreen Runtime
+            "{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}",  # Beta
+            "{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}",  # Dev
+        )
+        hives = (
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\EdgeUpdate\Clients"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\EdgeUpdate\Clients"),
+        )
+        for hive, base in hives:
+            for guid in guids:
+                try:
+                    with winreg.OpenKey(hive, base + "\\" + guid) as k:
+                        pv, _ = winreg.QueryValueEx(k, "pv")
+                        if pv and str(pv).strip() and str(pv).strip() != "0.0.0.0":
+                            return str(pv).strip()
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return ""
+
+
+def has_pywebview_module():
+    try:
+        import webview  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def find_chromium_app_browser():
+    """定位本机 Edge / Chrome 可执行文件，用于 --app= 独立窗口降级方案。"""
+    if os.name == "nt":
+        pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        la = os.environ.get("LOCALAPPDATA") or ""
+        cands = [
+            os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(la, "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+        for c in cands:
+            if c and os.path.isfile(c):
+                return c
+    elif sys.platform == "darwin":
+        for c in (
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ):
+            if os.path.isfile(c):
+                return c
+    return ""
+
+
+def choose_desktop_window_mode(prefer_shell=True, has_pywebview=None, has_webview2=None,
+                               platform_name=None, has_app_browser=None):
+    """选择桌面窗口模式：'webview' | 'app_window' | 'browser'。"""
+    plat = platform_name or sys.platform
+    if not prefer_shell:
+        return "browser"
+    if has_pywebview is None:
+        has_pywebview = has_pywebview_module()
+    if plat.startswith("win"):
+        if has_webview2 is None:
+            has_webview2 = bool(detect_webview2_runtime())
+        if has_pywebview and has_webview2:
+            return "webview"
+    if has_app_browser is None:
+        has_app_browser = bool(find_chromium_app_browser())
+    if has_app_browser:
+        return "app_window"
+    return "browser"
+
+
+def detect_windows_dark_theme():
+    """读取 Windows 应用深浅色偏好，用于避免 WebView2 壳启动时白闪。"""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return int(val) == 0
+    except Exception:
+        return False
 
 
 def _mac_launch_agent_path():
@@ -298,8 +427,18 @@ def check_desktop_release(current_version, repo=REPO_SLUG, gh_api="https://api.g
     }
 
 
-def open_url(url):
+def open_url(url, prefer_app_window=False):
+    if prefer_app_window:
+        browser = find_chromium_app_browser()
+        if browser:
+            try:
+                subprocess.Popen([browser, "--app=" + url],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except Exception:
+                pass
     webbrowser.open(url)
+    return True
 
 
 def open_path(path):

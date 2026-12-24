@@ -120,6 +120,10 @@ jobs:
             --hidden-import status_server
             --hidden-import core_manager
             --hidden-import tray_core
+            --hidden-import shell_window
+            --collect-all webview
+            --collect-submodules clr_loader
+            --collect-submodules pythonnet
             --add-data "icon.png;."
             --add-data "icon.ico;."
             --add-data "icon-tray-on.png;."

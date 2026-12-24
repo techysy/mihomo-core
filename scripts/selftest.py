@@ -1788,7 +1788,7 @@ def test_packaging(rep, work):
     for rel in (
         "Dockerfile", "docker-compose.yml", ".dockerignore",
         "app/core_manager.py", "server/start.sh", "server/mihomo-core.service",
-        "desktop/tray_app.py", "desktop/tray_core.py", "desktop/ctl_entry.py",
+        "desktop/tray_app.py", "desktop/tray_core.py", "desktop/shell_window.py", "desktop/ctl_entry.py",
         "desktop/requirements.txt", "desktop/gen_desktop_icons.py",
         "desktop/installer.iss", "desktop/build.ps1", "desktop/build.sh",
         "desktop/icon.png", "desktop/icon.ico", "desktop/icon-tray-on.png",
@@ -2023,6 +2023,17 @@ def test_crossplatform(rep, tmp):
     env_desk1 = TC.desktop_env_from_config(cfg1, d_cfg_dir)
     rep.eq("开启局域网后绑定 0.0.0.0", env_desk1.get("MIHOMO_BIND_HOST"), "0.0.0.0")
     rep.check("桌面托盘双语词条可用", "MetaCubeXD" in TC.tr("menu.openPanel", loc="zh-CN"))
+    rep.check("桌面壳默认启用且尺寸合法",
+              cfg0.get("window_shell") is True and int(cfg0.get("window_width", 0)) >= 480)
+    rep.eq("有 pywebview + WebView2 时选中原生壳模式",
+           TC.choose_desktop_window_mode(True, True, True, "win32", True), "webview")
+    rep.eq("缺 WebView2 时降级 --app= 独立窗口",
+           TC.choose_desktop_window_mode(True, True, False, "win32", True), "app_window")
+    rep.eq("禁用壳模式时回退浏览器",
+           TC.choose_desktop_window_mode(False, True, True, "win32", True), "browser")
+    rep.eq("无浏览器无 WebView2 时兜底 browser",
+           TC.choose_desktop_window_mode(True, False, False, "linux", False), "browser")
+    rep.check("桌面托盘含打开主窗口词条", bool(TC.tr("menu.showWindow", loc="zh-CN")))
 
     # 假 Release 检查桌面更新
     import http.server
@@ -2057,7 +2068,8 @@ def test_crossplatform(rep, tmp):
 
     cp_hc = subprocess.run([sys.executable, os.path.join(desk_dir, "tray_app.py"), "--headless-check"],
                            capture_output=True, text=True, timeout=15)
-    rep.check("桌面托盘 headless-check 正常", cp_hc.returncode == 0 and "OK version=" in (cp_hc.stdout or ""))
+    rep.check("桌面托盘 headless-check 正常",
+              cp_hc.returncode == 0 and "OK version=" in (cp_hc.stdout or "") and "shell_mode=" in (cp_hc.stdout or ""))
 
     cp_py = subprocess.run([sys.executable, "-m", "mihomo_core.cli", "version"],
                            cwd=ROOT, capture_output=True, text=True, timeout=15)
